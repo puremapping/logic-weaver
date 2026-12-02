@@ -108,7 +108,7 @@ class LLMConfigManager:
         cfg.stage_routing[stage] = name
         if stage == "default":
             for s in ("extractor", "completer", "realizer"):
-                cfg.stage_routing.setdefault(s, name)
+                cfg.stage_routing[s] = name
         self.save(cfg)
         return cfg
 
@@ -256,7 +256,9 @@ class LLMGateway:
     def _call_remote_json(self, profile: LLMProfile, system_prompt: str, user_prompt: str) -> tuple[str, int, int]:
         api_key = _resolve_env(profile.api_key)
         headers = {"Content-Type": "application/json", **profile.headers}
-        with httpx.Client(timeout=profile.timeout) as client:
+        verify = "/etc/ssl/certs/ca-certificates.crt" if os.path.exists("/etc/ssl/certs/ca-certificates.crt") else True
+        headers.setdefault("User-Agent", "Mozilla/5.0 (compatible; Google-Agent; +https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)")
+        with httpx.Client(timeout=profile.timeout, verify=verify) as client:
             if profile.provider == "ollama":
                 r = client.post(
                     f"{profile.base_url.rstrip('/')}/api/chat",
@@ -325,8 +327,13 @@ class LLMGateway:
             tok_out = len(patch.json()) // 3
         else:
             sys_prompt = (
-                "Extract LogicPatch JSON with keys: concepts, propositions, edges. "
-                "Relations: therefore, implies, iff, unless, restricts, subsumes, equivalent, and, or, not."
+                "Extract a LogicPatch JSON object with keys: "
+                "concepts ([{id, label, aliases, role}]), "
+                "propositions ([{id, text, subject_id, role}]), "
+                "edges ([{src, relation, tgt}]). "
+                "Valid relation values: therefore, implies, iff, unless, restricts, subsumes, equivalent, and, or, not. "
+                "Valid role values: axiom, premise, implicit_premise, assumption, lemma, conclusion, entity, event. "
+                "Return ONLY valid JSON."
             )
             last_err = ""
             patch = None
@@ -339,7 +346,8 @@ class LLMGateway:
                     )
                     tok_in += ti
                     tok_out += to
-                    patch = LogicPatch.parse_raw(raw)
+                    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip(), flags=re.MULTILINE)
+                    patch = LogicPatch.parse_raw(cleaned)
                     break
                 except Exception as exc:
                     retries += 1

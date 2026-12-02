@@ -278,3 +278,7 @@ def ui(ctx: click.Context, port: int, host: str) -> None:
 
     app = create_app(ctx.obj["project_dir"])
     uvicorn.run(app, host=host, port=port)
+
+
+if __name__ == "__main__":
+    main()
