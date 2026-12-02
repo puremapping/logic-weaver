@@ -1,0 +1,266 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LogicWeaver 工作台（A/B 实验与可观测性版）</title>
+  <style>
+    :root { --bg: #0f172a; --panel: #1e293b; --border: #334155; --text: #f1f5f9; --muted: #94a3b8; --accent: #38bdf8; --ok: #22c55e; --warn: #f59e0b; --err: #ef4444; }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); height: 100vh; display: flex; flex-direction: column; }
+    header { display: flex; align-items: center; justify-content: space-between; padding: 10px 16px; background: var(--panel); border-bottom: 1px solid var(--border); gap: 12px; }
+    .brand { font-weight: 700; font-size: 16px; color: var(--accent); }
+    .toolbar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    button, select, input, textarea { background: #0f172a; color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 6px 10px; font-size: 13px; }
+    button { cursor: pointer; }
+    button.primary { background: var(--accent); color: #0f172a; font-weight: 600; border-color: var(--accent); }
+    .badge { background: var(--warn); color: #000; border-radius: 999px; padding: 1px 7px; font-size: 11px; font-weight: 700; margin-left: 4px; }
+    main { flex: 1; display: grid; grid-template-columns: 280px 1fr 340px; overflow: hidden; }
+    main.ab-mode { grid-template-columns: 1fr 1fr; }
+    .pane { border-right: 1px solid var(--border); padding: 12px; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; }
+    .pane:last-child { border-right: none; }
+    .card { background: rgba(15,23,42,0.7); border: 1px solid var(--border); border-radius: 8px; padding: 10px; font-size: 13px; }
+    .card.highlight { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+    .muted { color: var(--muted); font-size: 12px; }
+    .span-line { padding: 4px 6px; border-radius: 4px; cursor: pointer; transition: background 0.15s; }
+    .span-line:hover, .span-line.highlight { background: rgba(56,189,248,0.2); }
+    .modal-backdrop { position: fixed; inset: 0; background: rgba(0,0,0,0.65); display: none; align-items: center; justify-content: center; z-index: 50; }
+    .modal-backdrop.open { display: flex; }
+    .modal { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 16px; width: 520px; max-width: 92vw; display: flex; flex-direction: column; gap: 10px; }
+    .hidden { display: none !important; }
+    .vote-bar { position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); background: var(--panel); border: 1px solid var(--accent); padding: 10px 16px; border-radius: 999px; display: flex; gap: 10px; align-items: center; box-shadow: 0 8px 24px rgba(0,0,0,0.4); }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">LogicWeaver v3 <span class="muted" id="projectName"></span></div>
+    <div class="toolbar">
+      <select id="backendSelect" onchange="switchBackend(this.value)">
+        <option value="dual_layer">Dual-Layer 双层架构 (B)</option>
+        <option value="unified">Unified 同底层架构 (A)</option>
+      </select>
+      <button onclick="toggleABMode()" id="abToggleBtn">A/B 并排对照模式</button>
+      <button class="primary" onclick="openModal('parseModal')">输入文本拆解</button>
+      <button onclick="runCheckAndComplete()">诊断 & 补全 <span class="badge" id="diagBadge">0</span></button>
+      <button onclick="openLLMModal()">LLM 配置中心</button>
+    </div>
+  </header>
+
+  <main id="workbench">
+    <section class="pane" id="leftPane">
+      <strong>概念与命题浏览器</strong>
+      <div class="muted">概念 (Concepts)</div>
+      <div id="conceptList"></div>
+      <div class="muted">命题 (Propositions)</div>
+      <div id="propList"></div>
+    </section>
+
+    <section class="pane" id="centerPane">
+      <div style="display:flex;justify-content:space-between;align-items:center;">
+        <strong>逻辑图谱 / 树视图</strong>
+        <select id="viewMode" onchange="refreshAll()">
+          <option value="graph">图谱视图 (Graph)</option>
+          <option value="tree">树投影视图 (Tree)</option>
+        </select>
+      </div>
+      <div id="canvasArea"></div>
+    </section>
+
+    <section class="pane" id="rightPane">
+      <div style="display:flex;justify-content:space-between;align-items:center;">
+        <strong>线性导出预览</strong>
+        <select id="exportFmt" onchange="refreshExport()">
+          <option value="prose">自然段落</option>
+          <option value="outline">Markdown 大纲</option>
+        </select>
+      </div>
+      <div id="exportPreview"></div>
+    </section>
+  </main>
+
+  <main id="abWorkspace" class="ab-mode hidden">
+    <section class="pane">
+      <div style="display:flex;justify-content:space-between;">
+        <strong id="leftLabel">候选方案 Left</strong>
+        <span class="muted" id="leftStats"></span>
+      </div>
+      <div id="leftResult"></div>
+    </section>
+    <section class="pane">
+      <div style="display:flex;justify-content:space-between;">
+        <strong id="rightLabel">候选方案 Right</strong>
+        <span class="muted" id="rightStats"></span>
+      </div>
+      <div id="rightResult"></div>
+    </section>
+    <div class="vote-bar">
+      <label><input type="checkbox" id="blindCheck" checked onchange="renderAB()"> 匿名盲测</label>
+      <button onclick="voteAB('left')">左侧更优</button>
+      <button onclick="voteAB('tie')">平局</button>
+      <button onclick="voteAB('right')">右侧更优</button>
+    </div>
+  </main>
+
+  <div class="modal-backdrop" id="parseModal">
+    <div class="modal">
+      <strong>输入自然语言文本进行逻辑拆解</strong>
+      <textarea id="parseInput" rows="5">电网系统正常运行。因此城市供电保持稳定。除非发生极端雷暴导致主变电站跳闸。</textarea>
+      <div style="display:flex;justify-content:flex-end;gap:8px;">
+        <button onclick="closeModal('parseModal')">取消</button>
+        <button class="primary" onclick="submitParse()">开始拆解</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-backdrop" id="llmModal">
+    <div class="modal">
+      <strong>LLM 配置中心</strong>
+      <div id="llmStatus" class="muted"></div>
+      <div style="display:flex;gap:8px;justify-content:flex-end;">
+        <button onclick="testLLM()">测试连接</button>
+        <button onclick="closeModal('llmModal')">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    let currentState = null;
+    let abData = null;
+    let abOrder = ['unified', 'dual_layer'];
+    let abMode = false;
+
+    function openModal(id) { document.getElementById(id).classList.add('open'); }
+    function closeModal(id) { document.getElementById(id).classList.remove('open'); }
+
+    async function refreshAll() {
+      const res = await fetch('/api/status');
+      currentState = await res.json();
+      document.getElementById('projectName').textContent = `(${currentState.meta.name})`;
+      document.getElementById('backendSelect').value = currentState.backend;
+      document.getElementById('diagBadge').textContent = currentState.validation.diagnostics.length;
+      renderWorkbench();
+      await refreshExport();
+    }
+
+    function renderWorkbench() {
+      const snap = currentState.snapshot;
+      document.getElementById('conceptList').innerHTML = snap.concepts.map(c =>
+        `<div class="card" data-node="${c.id}"><b>${c.label}</b><div class="muted">别名: ${c.aliases.join(', ') || '无'}</div></div>`
+      ).join('') || '<div class="muted">暂无概念</div>';
+
+      document.getElementById('propList').innerHTML = snap.propositions.map(p =>
+        `<div class="card" data-node="${p.id}">
+          <div><b>[${p.role}]</b> ${p.text}</div>
+          <div class="muted">${p.id} · ${p.origin} · ${p.review_status}</div>
+          ${p.review_status === 'pending_review' ? `<div style="margin-top:6px;display:flex;gap:6px;">
+            <button onclick="reviewProp('${p.id}','accept')">✓ 采纳</button>
+            <button onclick="reviewProp('${p.id}','reject')">✕ 拒绝</button>
+          </div>` : ''}
+        </div>`
+      ).join('') || '<div class="muted">暂无命题</div>';
+
+      document.getElementById('canvasArea').innerHTML = snap.edges.map(e =>
+        `<div class="card">${e.src} <b>--${e.relation}--&gt;</b> ${e.tgt}
+          ${['subsumes','restricts','equivalent'].includes(e.relation) ? `<button style="float:right" onclick="reifyEdge('${e.id}')">物化为公理</button>` : ''}
+        </div>`
+      ).join('') || '<div class="muted">暂无关系边</div>';
+    }
+
+    async function refreshExport() {
+      const fmt = document.getElementById('exportFmt').value;
+      const res = await fetch(`/api/export?fmt=${fmt}`);
+      const data = await res.json();
+      const spans = data.export.node_spans || {};
+      const lines = Object.entries(spans).map(([nid, text]) =>
+        `<div class="span-line" data-node="${nid}" onmouseenter="highlightNode('${nid}', true)" onmouseleave="highlightNode('${nid}', false)">${text}</div>`
+      );
+      document.getElementById('exportPreview').innerHTML = lines.join('') || `<pre>${data.export.content}</pre>`;
+    }
+
+    function highlightNode(nid, on) {
+      document.querySelectorAll(`[data-node="${nid}"]`).forEach(el => {
+        el.classList.toggle('highlight', on);
+      });
+    }
+
+    async function switchBackend(val) {
+      await fetch('/api/backend/switch', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({backend: val}) });
+      await refreshAll();
+    }
+
+    async function submitParse() {
+      const text = document.getElementById('parseInput').value;
+      closeModal('parseModal');
+      if (abMode) {
+        const res = await fetch('/api/ab/compare', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({text}) });
+        abData = await res.json();
+        renderAB();
+      } else {
+        await fetch('/api/parse', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({text}) });
+        await refreshAll();
+      }
+    }
+
+    async function runCheckAndComplete() {
+      await fetch('/api/complete', { method: 'POST' });
+      await refreshAll();
+    }
+
+    async function reviewProp(prop_id, action) {
+      await fetch('/api/review', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({prop_id, action}) });
+      await refreshAll();
+    }
+
+    async function reifyEdge(edge_id) {
+      await fetch(`/api/reify/${edge_id}`, { method: 'POST' });
+      await refreshAll();
+    }
+
+    async function toggleABMode() {
+      abMode = !abMode;
+      document.getElementById('workbench').classList.toggle('hidden', abMode);
+      document.getElementById('abWorkspace').classList.toggle('hidden', !abMode);
+      if (abMode && !abData) {
+        const text = document.getElementById('parseInput').value;
+        const res = await fetch('/api/ab/compare', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({text}) });
+        abData = await res.json();
+        renderAB();
+      }
+    }
+
+    function renderAB() {
+      if (!abData) return;
+      const blind = document.getElementById('blindCheck').checked;
+      const [L, R] = abOrder;
+      document.getElementById('leftLabel').textContent = blind ? '方案 A（盲测隐藏）' : L;
+      document.getElementById('rightLabel').textContent = blind ? '方案 B（盲测隐藏）' : R;
+      document.getElementById('leftStats').textContent = `${abData[L].total_ms} ms`;
+      document.getElementById('rightStats').textContent = `${abData[R].total_ms} ms`;
+      document.getElementById('leftResult').innerHTML = `<pre class="card">${abData[L].export.content}</pre>`;
+      document.getElementById('rightResult').innerHTML = `<pre class="card">${abData[R].export.content}</pre>`;
+    }
+
+    async function voteAB(choice) {
+      const winner = choice === 'tie' ? 'tie' : (choice === 'left' ? abOrder[0] : abOrder[1]);
+      const blind = document.getElementById('blindCheck').checked;
+      await fetch('/api/ab/vote', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({winner, blind_mode: blind}) });
+      alert('已记录盲测偏好至 telemetry.jsonl');
+    }
+
+    async function openLLMModal() {
+      const res = await fetch('/api/llm/profiles');
+      const cfg = await res.json();
+      document.getElementById('llmStatus').innerHTML = `<pre>${JSON.stringify(cfg.stage_routing, null, 2)}</pre>`;
+      openModal('llmModal');
+    }
+
+    async function testLLM() {
+      const res = await fetch('/api/llm/test', { method: 'POST' });
+      const data = await res.json();
+      document.getElementById('llmStatus').innerHTML = `<pre>${JSON.stringify(data, null, 2)}</pre>`;
+    }
+
+    refreshAll();
+  </script>
+</body>
+</html>
